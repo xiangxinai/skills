@@ -1,72 +1,63 @@
 ---
 name: xiangxin
-description: 使用象信 AI 的系统一模型象信（xiangxin，模型名 xiangxin-latest）做结构化判断——分类、打分、是非判断、路由、护栏、过滤、抽取候选选择。Use when code needs a fast, calibrated, typed decision about text or JSON (Choice / Score / Noul) via POST https://api.xiangxinai.cn/v1/systemone, when using the `xiangxin-sdk` Python package or the `@xiangxinai/sdk` JavaScript/TypeScript package, or when the user mentions 象信 / Xiangxin / XIANGXIN_API_KEY.
+description: 设计、审查和调试象信 AI 系统一 API 集成。用于文本和图片的结构化判断、分类路由、证据抽取和定位，选择 Choice、Score、Noul、Box 或 Span，或使用 xiangxin-sdk、@xiangxinai/sdk、XIANGXIN_API_KEY 时。
 ---
 
-# 象信 AI（Xiangxin）智能体 Skill
+# 使用象信 AI 构建判断流程
 
-> English summary: Xiangxin (`xiangxin`) is a System One model with a single public model: versioned id `xiangxin-2.0.0` ("象信 2.0"), alias `xiangxin-latest` (default, use it in code). It is not fine-tuned per customer; the same weights serve every account. It takes a `state` (string / JSON object / array) plus a map of typed questions (`choice`, `score`, `noul`) and returns calibrated probabilities in one call. It never generates text. Your job as a coding agent: keep control flow in code, ask many small questions per call, and branch on probabilities/confidence. The rest of this file is in Chinese; code identifiers and field names are in English and must be used exactly.
+象信接收应用提供的状态（`state`）和一组独立问题（`questions`），一次返回以问题 ID 为键的结构化答案。请求模型名使用 `xiangxin`。先写出业务分支，再决定每个分支需要问什么。例如，客户是否明确要求退货交给模型，订单是否已退款从数据库查，两者怎样决定下一步写在代码里。给信息不足、没有匹配和 API 失败分别留出处理路径。
 
-完整文档：https://docs.xiangxinai.cn （每页加 `.md` 可取原文；索引 https://docs.xiangxinai.cn/llms.txt ，全文 https://docs.xiangxinai.cn/llms-full.txt ）。
+## 选择问题类型
 
-## 1. 什么时候用象信，什么时候不用
+| 要拿到的结果 | 类型 | 代码读取什么 |
+| --- | --- | --- |
+| 在互斥候选中选一项 | Choice | `choice` 是选项键，`probabilities` 给出各选项的概率。目标可能缺席时，设计“其他”选项或另问 Noul。 |
+| 在有序档位上衡量程度 | Score | `score` 是档位序号的加权平均；查看 `probabilities` 可区分集中在中间档和两端各占一半。 |
+| 某个陈述是否成立 | Noul | `noul` 是“是”的概率。多个条件可同时成立时，每个条件单独问。 |
+| 一张图片中某个目标的位置 | Box | `box.left/top/right/bottom` 是归一化坐标。请求中提供图片资产；Box 总会给框，目标可能缺席时用同请求的 Noul 判断是否采用。 |
+| 文本里所有符合描述的原文片段 | Span | `spans` 给出零到多个匹配的位置、原文和逐段置信度，用于提取、打码或高亮。 |
 
-**适合**：代码需要一个"几秒钟内一个懂行的人能拍板"的判断，且答案空间可以事先枚举：
-- 工单/消息分类与路由（Choice）
-- 情绪、紧急度、质量、风险按档位打分（Score）
-- "这段话是否包含 X""是否满足条件 Y"之类的是非判断（Noul）
-- 给大模型的输入/输出做护栏；RAG 段落过滤；从候选里挑出正确的抽取结果；把自然语言映射到函数名和枚举参数
+## Span：从原文定位到字符
 
-**不适合**（请用代码或生成式大模型）：
-- 生成文字、写回复、写代码、总结
-- 精确计算：计数、算术、日期先后与间隔、金额比较——**在代码里做**
-- 需要多步推理或大量世界知识的难题
-- 象信不是编程智能体背后的聊天模型，不能替换 Claude / GPT 等作为 agent 的 LLM
-
-### 模型名
-
-只有一个模型：**象信**。代码里写别名 `xiangxin-latest`（SDK 默认值，指向 `xiangxin-2.0.0`）；调好阈值后可以固定版本号 `xiangxin-2.0.0`。其他模型名返回 404 `model_not_found`。象信不按客户微调，要让它贴合业务，靠 `state` 里的资料和 `instructions` / `criteria` 里写清的规则。
-
-## 2. 接口速查
-
-```http
-POST https://api.xiangxinai.cn/v1/systemone
-Authorization: Bearer $XIANGXIN_API_KEY        # 形如 sk-xx-...
-Content-Type: application/json
-```
+向 `POST https://api.xiangxinai.cn/v1/systemone` 发送以下 JSON，请求头使用 `Authorization: Bearer $XIANGXIN_API_KEY` 和 `Content-Type: application/json`。每道 Span 题用 `instructions` 描述一类目标及其边界，省略 `criteria`。它搜索 state 中的字符串值，JSON 键名和图片中的文字不在搜索范围内。
 
 ```json
 {
-  "model": "xiangxin-latest",
-  "state": {"工单": "买的空气炸锅用了两天就不加热了，申请退货，今天能处理吗？", "订单状态": "已签收"},
+  "model": "xiangxin",
+  "state": {"messages": [{"text": "📦收件人：张伟，周五送达。"}]},
   "questions": {
-    "category": {"type": "choice", "instructions": "`工单` 属于哪类诉求？",
-                 "criteria": {"退换货": "退货、换货、退款", "物流": "发货、配送、签收问题", "咨询": "使用方法、商品参数", "其他": null}},
-    "anger":    {"type": "score", "instructions": "`工单` 中客户的不满程度", "criteria": ["平静", "有些不满", "明显生气", "非常愤怒"]},
-    "urgent":   {"type": "noul", "instructions": "客户是否要求当天或尽快处理？"}
+    "recipients": {"type": "span", "instructions": "找出所有收件人的姓名，只取姓名本身。"},
+    "has_delivery_day": {"type": "noul", "instructions": "留言是否指定了送达日期或星期几？"}
   }
 }
 ```
 
-响应（数值为示意）：
+对应的 `answers.recipients` 示例（概率为示意）：
 
 ```json
 {
-  "model": "xiangxin-2.0.0",
-  "answers": {
-    "category": {"type": "choice", "choice": "退换货", "probabilities": {"退换货": 0.91, "物流": 0.02, "咨询": 0.04, "其他": 0.03}, "confidence": 0.88},
-    "anger":    {"type": "score", "score": 1.18, "legend": {"0": "平静", "1": "有些不满", "2": "明显生气", "3": "非常愤怒"}, "probabilities": {"0": 0.06, "1": 0.72, "2": 0.20, "3": 0.02}, "confidence": 0.72},
-    "urgent":   {"type": "noul", "noul": 0.93}
-  },
-  "usage": {"input_tokens": 231, "output_tokens": 45}
+  "type": "span",
+  "spans": [
+    {"path": "/messages/0/text", "start": 5, "end": 7, "text": "张伟", "confidence": 0.98}
+  ],
+  "confidence": 0.99
 }
 ```
 
-- `choice`：概率最高的选项键；`probabilities` 覆盖所有选项，两位小数、和为 1；`confidence = (n·peak − 1)/(n − 1)`。
-- `score`：`Σ i·pᵢ`，可以落在两档之间；`confidence = max pᵢ`。
-- `noul`：答案为"是"的概率（0–1），没有 `confidence`。
-- `GET /v1/models` 列出可用模型名。
-- 响应头：`x-request-id`（排查问题时记录它）、`x-xiangxin-model-ms`、`x-xiangxin-total-ms`。
+- 用 JSON Pointer 的 `path` 在原始 state 中取字符串。根字符串的路径为 `""`；路径段中 `~1` 表示斜线，`~0` 表示波浪号。
+- `start` 包含、`end` 不包含，单位是 Unicode 码点。Python 用 `value[start:end]`；JavaScript 用 `Array.from(value).slice(start, end).join("")`。上例开头的 emoji 算一个码点。
+- 无匹配时 `spans` 为空数组。外层 `confidence` 衡量是否存在目标，每段的 `confidence` 衡量该段匹配。评测脱敏时同时看漏标和边界偏差；批量替换时按路径分组，合并重叠区间，再从后往前改。
+- 需要原文及位置直接问 Span；有固定候选且需选出规范化值时用 Choice。SDK 版本的类型声明若没有 Span，可直接发送上面的 HTTP 请求。更多例子见 [Span 文档](https://docs.xiangxinai.cn/primitives/span.md)。
+
+## 设计 state 和问题
+
+1. **从动作倒推输入。** 把路由或操作条件列出来。金额、日期、权限、精确查表由代码计算；语言意图、图像内容、文本边界交给模型。每道题都应有一个消费其答案的分支。
+2. **让问题能凭所给材料回答。** 给对话标明说话人，保留会改变判断的上下文，解释内部简称。把已知事实作为有意义的 JSON 字段传入，在题中用反引号引用路径。检查截断后是否丢了否定词、说话人或被引用的内容。
+3. **问可观察的事实，每题一个判断。** “客户问退款政策”与“客户要求给这笔订单退款”可以用这样的具体反例区分。模型看得到选项名，看不到问题 ID。把完整问题写进 instructions，用有意义的键命名选项；给每档 Score 写一个能独立理解的情形。
+4. **共享 state 的问题合并请求。** 每题独立求值，不能引用另一题的答案。可以同时问“是否要求退货”和“指的是哪件商品”，在代码里按需采用后者。下一题需要新证据、依赖上一步确定的候选，或共享上下文经验证会干扰判断时，再拆分请求。
+5. **按用途读取概率。** Choice 的最高概率选项适合作为默认结果；分布的集中程度与业务准确率需要分别评估。给 Noul 的中间区间设计复核或补充信息的路径。用自己的标注数据衡量不同阈值下的错误率和覆盖率。
+
+## SDK 接入
 
 ### Python SDK
 
@@ -78,7 +69,7 @@ export XIANGXIN_API_KEY=sk-xx-...
 ```python
 from xiangxin import XiangxinClient, Choice, Score, Noul
 
-with XiangxinClient() as client:          # 读取 XIANGXIN_API_KEY / XIANGXIN_BASE_URL
+with XiangxinClient(model="xiangxin") as client:          # 读取 XIANGXIN_API_KEY / XIANGXIN_BASE_URL
     resp = client.system_one(
         state={"工单": ticket_text},
         questions={
@@ -96,7 +87,7 @@ urgent = resp.answers["urgent"].noul
 print(resp.model, resp.usage.input_tokens)
 ```
 
-异步：`from xiangxin import AsyncXiangxinClient`，`async with AsyncXiangxinClient() as client: resp = await client.system_one(...)`。批量处理时用 `asyncio.Semaphore` 控制并发。
+异步：`from xiangxin import AsyncXiangxinClient`，`async with AsyncXiangxinClient(model="xiangxin") as client: resp = await client.system_one(...)`。批量处理时用 `asyncio.Semaphore` 控制并发。
 
 异常（均可从 `xiangxin` 导入）：`AuthenticationError`(401)、`InsufficientBalanceError`(402，余额不足，请去控制台充值)、`NotFoundError`(404 模型不存在)、`UnprocessableEntityError`(422 请求不合法)、`RateLimitError`(429)、`OverloadedError`(529)、`InternalServerError`(5xx)、`APIConnectionError`、`APITimeoutError`；基类 `APIError`（`.status_code`、`.detail`）< `XiangxinError`。SDK 默认对 429/529/5xx 做指数退避重试并尊重 `retry-after`（`RetryPolicy`）。**不要**再在外面套一层重试循环。
 
@@ -110,7 +101,7 @@ export XIANGXIN_API_KEY=sk-xx-...
 ```ts
 import { XiangxinClient, choice, noul, score } from '@xiangxinai/sdk'
 
-const client = new XiangxinClient()        // 读取 XIANGXIN_API_KEY / XIANGXIN_BASE_URL
+const client = new XiangxinClient({ defaultModel: 'xiangxin' })        // 读取 XIANGXIN_API_KEY / XIANGXIN_BASE_URL
 const { answers, usage, model } = await client.systemOne({
   state: { 工单: ticketText },
   questions: {
@@ -129,73 +120,40 @@ answers.urgent.noul
 - 错误类与 Python 同名（`status` 而非 `status_code`），另有 `PermissionDeniedError`(403)、`APIUserAbortError`（`AbortSignal` 取消）；`RateLimitError.retryAfter` 为秒。超时单位是毫秒（默认 30000）。
 - **只在服务端使用**（Node.js / 边缘函数）。不要把 API 密钥放进浏览器代码；前端请走自己的服务端代理。SDK 在浏览器中默认拒绝创建客户端。
 
-## 3. 设计问题的规则（最重要）
+## 评测与排错
 
-1. **一个问题只问一件事。** 像"分析这条消息并决定怎么处理"这种问题要拆掉：拆成几个 Choice / Score / Noul，在代码里组合。
-2. **一次请求问全。** 同一个 state 的所有问题放进同一个请求——问题之间彼此隔离、并行评估，多问几个几乎不增加延迟，只多一点 token。可能用得上的问题也一起问（推测式扇出），用不上就在代码里忽略。**不要**写一个问题一次请求的循环。
-3. **问题 ID 模型看不到**，完整的问题必须写在 `instructions` 里。
-4. **Choice 选项的键名模型看得到**：用有意义的键（`退换货` 优于 `opt1`），描述写清楚边界；选项之间不要重叠；答案可能不在列表里时加 `其他` / `都不是`。
-5. **Score 的每一档都要写成可观察的描述**（"明显生气：出现指责或威胁投诉"），2–10 档，从低到高排列。
-6. **Noul 要有清晰的判定条件**。想量"程度"用 Score，不要用 Noul 的 0.5 表示"中等"。避免双重否定，`criteria.true/false` 不要和 instructions 相矛盾。
-7. **结构化 state**：用 JSON 对象给每部分起名字，在 instructions 里用反引号路径指向它：`` `订单.明细[0].金额` ``。只放判断需要的内容——无关的长文本会降低准确率。
-8. **instructions / criteria 也可以是对象**：把问题放一个字段，把它引用的数据放其他字段。
-9. **有依赖才分两次请求**：只有当第二个请求的 state、问题或选项必须依赖第一个答案时（比如先粗分类再展开子类别选项）才串行。
+- 用有代表性的正例、容易混淆的反例和空结果分别验证。对 Span 加上多处匹配、嵌套字段和 emoji，并核对按位置切出的文本是否等于返回的 `text`。
+- 需要在线试跑时，使用任务已获授权的数据和调用额度。用同一 state 在一次请求里比较两种问法，逐条看答案，再用未参与调试的样本复测。API 失败应作为调用错误处理。
+- 错例先查实际发送的请求，再检查上下文、候选是否齐全、问题是否混合了多个判断，最后调整措辞。保留可复现的脱敏样本和规则版本。避免按单个错例硬编码阈值，或在测试里要求概率精确相等。
 
-## 4. 用概率和置信度控制行为
+## 按任务查文档
 
-```python
-# 所有问题文本和阈值集中放在一个模块里，方便人审阅和调整
-AUTO_CONFIDENCE = 0.80     # 高于此值自动执行
-REVIEW_CONFIDENCE = 0.50   # 低于此值直接转人工
-URGENT_THRESHOLD = 0.70
+接口字段、SDK 版本、限额、价格以及模型更新以象信在线文档为准。无法访问时，核对已安装 SDK 的类型声明或本地文档。
 
-ans = resp.answers["category"]
-if ans.confidence >= AUTO_CONFIDENCE:
-    route(ans.choice)
-elif ans.confidence >= REVIEW_CONFIDENCE:
-    route_with_confirmation(ans.choice)
-else:
-    send_to_human()
-```
+- 查协议与上传格式：[HTTP API](https://docs.xiangxinai.cn/api.md)、[图片](https://docs.xiangxinai.cn/images.md)、[Box](https://docs.xiangxinai.cn/primitives/box.md)、[SDK](https://docs.xiangxinai.cn/sdk.md)。
+- 设计应用：[系统一集成](https://docs.xiangxinai.cn/concepts/how-to-build-with-system-one.md)、[推测式扇出](https://docs.xiangxinai.cn/patterns/fan-out.md)、[组合评分](https://docs.xiangxinai.cn/patterns/composite-scoring.md)。
+- 按场景找例子：[意图路由](https://docs.xiangxinai.cn/patterns/intent-routing.md)、[函数调用](https://docs.xiangxinai.cn/cookbooks/function_calling.md)、[实战手册](https://docs.xiangxinai.cn/cookbooks.md)、[文档索引](https://docs.xiangxinai.cn/llms.txt)。
 
-- 阈值随风险变化：只读操作可以宽松，涉及资金、删除、对外发送的操作要严格。
-- 只想要"最可能的选项"就直接用 `choice`，不必到处设阈值；需要排序时用 `probabilities`。
-- 阈值要用**用户自己的标注数据**调：准备 50–200 条带标签样例，统计不同阈值下的准确率与自动化覆盖率。
-- 调好阈值后，把 `model` 固定为 `xiangxin-2.0.0`，别名 `xiangxin-latest` 会随新版本移动。
-- 数值是"近似确定"：同一请求重复调用，中间段概率可能有小幅波动。测试里不要断言精确相等，阈值不要卡在观察到的值上。
+<!-- Integration guidance adapted from typesafe-ai/skills v0.6.2 (302eea6).
+MIT License
 
-## 5. 常用模式
+Copyright (c) 2026 TypeSafe AI
 
-- **推测式扇出**：一次请求问 10–50 个问题，代码挑需要的用。
-- **置信度门控路由**：答案决定"做什么"，置信度决定"要不要自动做"。
-- **组合评分**：多个原子 Score/Noul → 代码里归一化加权；改权重不改提示词。
-- **意图路由**：Choice 决定交给确定性代码、专用大模型还是人工；加 `其他` 选项并用置信度兜底。
-- **抽取**：模型不生成值。先用正则/解析器/大模型产生候选，再用 Choice 让象信挑；日期拆成年、月、日等枚举 Choice，拼装和比较在代码里做。
-- **逐行检索**：把文档按行编号作为 Choice 选项（≤255 个，超了就分块），按概率取 top-k，再加一个 Noul 判断"文中是否有答案"。
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-## 6. 限制
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-| 项 | 值 |
-|---|---|
-| 单请求 | ≤ 64k token；state + 最长的一个问题 ≤ 32k token |
-| Choice 选项 | ≤ 255 |
-| Score 档位 | 2–10 |
-| 速率 | 每组织默认 250,000 token/秒、1,200 请求/分钟（超出返回 429；服务繁忙返回 529，均应按 retry-after 退避重试） |
-| 输入 | 仅文本（字符串、JSON 对象、数组）；图片/音频需先转成文字 |
-| 价格 | 输入 ¥0.042 / 百万 token；输出免费；注册送 ¥5（1 个月有效） |
-
-已知短板（详见 https://docs.xiangxinai.cn/model-jaggedness/xiangxin-2.0 ）：长 state 效果下降；选项难以区分时偏向靠前的选项；选项键名会影响结果；数值推理弱；对提示注入等对抗内容没有专门加固；不保证"问题与其否定之和为 1"之类的结构恒等。
-
-## 7. 隐私提示
-
-象信 AI 不直接使用 API 与 Playground 的请求内容、答案或账户数据训练模型，可能参考其类型与结构生成不含原始内容的合成数据来改进模型；请求内容最多保存 30 天，之后自动删除，用量元数据按法律要求保存用于计费。组织可在控制台 **设置 → 组织** 开启零内容留存（不保存、不用于合成数据）。服务与数据均部署在中国大陆。详见 https://docs.xiangxinai.cn/privacy 。写代码时不要把不必要的个人信息放进 state，必要时先脱敏。
-
-## 8. 给智能体的工作清单
-
-1. 先问清楚：要判断什么？答案空间是什么？错判的代价是什么？
-2. 把问题写成常量（一个文件集中管理问题与阈值），用户会和你一起改问题。
-3. 用少量真实样例跑通（注册送 ¥5 额度，调用很便宜），打印 `probabilities` 看分布是否合理。
-4. 看错例：如果你发现自己在解释"其实我的意思是……"，把这句话补进 instructions 或 criteria。
-5. 数值、日期、计数、业务规则放在代码里；象信只负责语义判断。
-6. 处理 402（余额不足）时给出清晰提示："请到 https://console.xiangxinai.cn 充值"。
-7. 不要编造请求或响应字段；以本文件和 https://docs.xiangxinai.cn/api 为准。
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
