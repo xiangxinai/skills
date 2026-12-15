@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "xiangxin",
-      "description": "象信 AI API 的完整用法：Choice / Score / Noul / Box / Span 五种问题、置信度、架构模式与最佳实践",
+      "description": "象信 AI API 的视频、音频、图片和文本联合理解，Choice / Score / Noul / Box / Span 五种问题、置信度、架构模式与最佳实践",
       "source": "./"
     }
   ]
